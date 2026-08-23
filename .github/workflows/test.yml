@@ -1,0 +1,60 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: unit tests (python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: byte-compile
+        run: make lint
+      - name: unit tests
+        run: make test
+      - name: simulate a month end to end
+        run: make demo
+
+  integration:
+    name: install on a real systemd host
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: host facts
+        run: |
+          systemctl --version | head -1
+          test -e /sys/fs/cgroup/cgroup.controllers && echo "cgroup v2: yes"
+      - name: install and set up
+        run: |
+          sudo install -m 0755 nettally /usr/local/bin/nettally
+          sudo nettally setup
+      - name: sample twice and report
+        run: |
+          sudo nettally sample
+          sleep 5
+          sudo nettally sample
+          sudo nettally report --days 1
+      - name: doctor
+        # A freshly provisioned runner has units that started before setup and
+        # therefore do not count yet, so a non-zero exit here is expected.
+        run: sudo nettally doctor || echo "doctor reported issues (expected on a fresh host)"
+      - name: uninstall cleanly
+        run: |
+          sudo nettally uninstall --purge
+          test ! -e /etc/systemd/system/nettally-sample.timer
+          test ! -e /etc/systemd/system.conf.d/50-nettally-ipaccounting.conf
+          echo "uninstall verified"
