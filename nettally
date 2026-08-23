@@ -441,6 +441,16 @@ class Store:
             "AND b.hour >= ? AND b.hour < ? GROUP BY 1 ORDER BY 1", (start, end))
         return cur.fetchall()
 
+    def first_hour(self, start, end):
+        """Earliest interface bucket in the window, or None. Projections must be
+        based on the span actually observed: a period that began before install
+        would otherwise be treated as having carried no traffic until we looked."""
+        row = self.db.execute(
+            "SELECT MIN(b.hour) FROM bucket b JOIN series s ON s.id=b.series_id "
+            "WHERE s.source='iface' AND b.hour >= ? AND b.hour < ?",
+            (start, end)).fetchone()
+        return row[0] if row and row[0] is not None else None
+
     def meta_get(self, k):
         row = self.db.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
         return row[0] if row else None
@@ -571,13 +581,18 @@ def build_report(store, cfg, start, end):
     total = iface_rx + iface_tx
     now = int(time.time())
     if cfg["budget_bytes"] and start <= now < end:
-        elapsed = max(1, now - start)
+        first = store.first_hour(start, end)
+        basis = max(start, first) if first is not None else start
+        elapsed = max(1, now - basis)
         span = end - start
         rep["budget"] = {
             "limit": cfg["budget_bytes"],
             "used": total,
             "projected": int(total * span / elapsed),
             "period_end": end,
+            "observed_from": basis,
+            "observed_seconds": elapsed,
+            "partial": basis > start + HOUR,
         }
     return rep
 
@@ -643,6 +658,14 @@ def print_report(rep, iec=False, width=34):
         pe = datetime.fromtimestamp(b["period_end"]).strftime("%Y-%m-%d")
         print(f"  BUDGET  {human(b['used'], iec)} of {human(b['limit'], iec)} "
               f"used ({pct:.0f}%) · projected {human(b['projected'], iec)} by {pe}{flag}")
+        if b.get("partial"):
+            hours = b["observed_seconds"] / 3600
+            since = datetime.fromtimestamp(b["observed_from"]).strftime("%Y-%m-%d %H:%M")
+            unit = f"{hours:.1f} hours" if hours < 48 else f"{hours / 24:.1f} days"
+            print(f"          projected from {unit} of data since {since}; the period "
+                  "began before")
+            print("          nettally was installed, so 'used' covers only what was "
+                  "measured")
         print()
 
 

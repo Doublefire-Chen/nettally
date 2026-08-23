@@ -262,6 +262,34 @@ class TestReport(StoreCase):
         rep = nt.build_report(self.store, self.cfg(), self.t0, self.t0 + nt.HOUR)
         self.assertEqual(rep["interface_total"], {"rx": 1000, "tx": 4000})
 
+    def test_projection_uses_observed_span_not_period_start(self):
+        """Installed midway through a billing period, the untouched first half
+        must not be treated as having carried zero traffic."""
+        import time as _t
+        now = int(_t.time())
+        start = (now - 20 * 86400) // nt.HOUR * nt.HOUR   # period began 20 days ago
+        end = start + 30 * 86400
+        obs = (now - 2 * 86400) // nt.HOUR * nt.HOUR      # but data starts 2 days ago
+        self.store.accumulate([("iface", "eth0", 0, 0)], obs)
+        self.store.accumulate([("iface", "eth0", 1_000_000, 0)], obs + 3600)
+        rep = nt.build_report(self.store, self.cfg(budget=10_000_000), start, end)
+        b = rep["budget"]
+        self.assertTrue(b["partial"])
+        # 1 MB over ~2 days, extrapolated across 30 days, is roughly 15 MB.
+        # Basing it on the full 20 elapsed days would give roughly 1.5 MB.
+        self.assertGreater(b["projected"], 8_000_000)
+        self.assertLess(b["observed_seconds"], 3 * 86400)
+
+    def test_projection_not_flagged_partial_when_data_covers_period(self):
+        import time as _t
+        now = int(_t.time())
+        start = (now - 2 * 86400) // nt.HOUR * nt.HOUR
+        end = start + 10 * 86400
+        self.store.accumulate([("iface", "eth0", 0, 0)], start)
+        self.store.accumulate([("iface", "eth0", 500, 500)], start + 3600)
+        rep = nt.build_report(self.store, self.cfg(budget=100_000), start, end)
+        self.assertFalse(rep["budget"]["partial"])
+
     def test_no_budget_key_without_budget(self):
         self.seed()
         rep = nt.build_report(self.store, self.cfg(), self.t0, self.t0 + nt.HOUR)
