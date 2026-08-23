@@ -621,7 +621,7 @@ def print_report(rep, iec=False, width=34):
 SAMPLE_SERVICE = """\
 [Unit]
 Description=nettally traffic sample
-Documentation=https://github.com/nettally/nettally
+Documentation=https://github.com/Doublefire-Chen/nettally
 
 [Service]
 Type=oneshot

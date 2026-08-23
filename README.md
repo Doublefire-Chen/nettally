@@ -37,13 +37,13 @@ billing period.**
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/OWNER/nettally/main/install.sh | sudo sh
+curl -fsSL https://raw.githubusercontent.com/Doublefire-Chen/nettally/main/install.sh | sudo sh
 ```
 
 Or from a checkout:
 
 ```sh
-git clone https://github.com/OWNER/nettally && cd nettally
+git clone https://github.com/Doublefire-Chen/nettally && cd nettally
 sudo make install
 ```
 

@@ -1,9 +1,9 @@
 #!/bin/sh
 # nettally installer.  Usage:
-#   curl -fsSL https://raw.githubusercontent.com/OWNER/nettally/main/install.sh | sudo sh
+#   curl -fsSL https://raw.githubusercontent.com/Doublefire-Chen/nettally/main/install.sh | sudo sh
 set -eu
 
-REPO="${NETTALLY_REPO:-OWNER/nettally}"
+REPO="${NETTALLY_REPO:-Doublefire-Chen/nettally}"
 REF="${NETTALLY_REF:-main}"
 BINDIR="${BINDIR:-/usr/local/bin}"
 URL="https://raw.githubusercontent.com/$REPO/$REF/nettally"
