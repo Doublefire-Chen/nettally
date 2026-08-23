@@ -1,0 +1,1058 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""nettally - per-service network traffic accounting for systemd Linux hosts.
+
+Answers the question "what did last month's traffic actually consist of?",
+per service, inbound and outbound, using counters the kernel already keeps:
+
+  systemd IPAccounting  (cgroup BPF, per unit)      -> services and scopes
+  nftables counters     (forward hook, per bridge)  -> container / routed traffic
+  /sys/class/net        (per interface)             -> ground truth
+
+Samples are folded into hourly buckets in SQLite with counter-reset detection,
+so unit restarts and reboots do not lose history.
+
+Everything here is Python standard library. No pip, no venv, no build step.
+"""
+
+import argparse
+import configparser
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta
+
+VERSION = "1.0.0"
+
+DB_PATH = os.environ.get("NETTALLY_DB", "/var/lib/nettally/nettally.db")
+CONFIG_PATH = os.environ.get("NETTALLY_CONFIG", "/etc/nettally/config.ini")
+NFT_CONF = "/etc/nettally/nftables.conf"
+NFT_TABLE = "nettally"
+SYSTEMD_DROPIN = "/etc/systemd/system.conf.d/50-nettally-ipaccounting.conf"
+UNIT_DIR = "/etc/systemd/system"
+UINT64_MAX = (1 << 64) - 1
+HOUR = 3600
+
+# A unit whose counter is unset reports one of these instead of a number.
+UNSET = ("[not set]", "", "-")
+
+
+# --------------------------------------------------------------------------
+# small helpers
+# --------------------------------------------------------------------------
+
+def run(cmd, check=False):
+    """Run a command, return (rc, stdout, stderr). Never raises on rc != 0."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True)
+    except (OSError, ValueError) as e:
+        if check:
+            die(f"failed to run {cmd[0]}: {e}")
+        return 127, "", str(e)
+    if check and p.returncode != 0:
+        die(f"{' '.join(cmd)} failed: {p.stderr.strip() or p.stdout.strip()}")
+    return p.returncode, p.stdout, p.stderr
+
+
+def die(msg, code=1):
+    print(f"nettally: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def need_root(what):
+    if os.geteuid() != 0:
+        die(f"{what} needs root; re-run with sudo")
+
+
+def human(n, iec=False):
+    """Format a byte count. Decimal by default, because that is how transit is billed."""
+    n = float(n)
+    units, step = (["B", "KiB", "MiB", "GiB", "TiB", "PiB"], 1024.0) if iec \
+        else (["B", "kB", "MB", "GB", "TB", "PB"], 1000.0)
+    for u in units:
+        if abs(n) < step or u == units[-1]:
+            return f"{int(n)} {u}" if u == "B" else f"{n:.1f} {u}"
+        n /= step
+    return f"{n:.1f} {units[-1]}"
+
+
+def parse_size(s):
+    """'2TB' / '500 GiB' / '1500000000' -> bytes."""
+    if s is None:
+        return None
+    s = str(s).strip().upper().replace(" ", "")
+    if not s:
+        return None
+    m = re.match(r"^([0-9]*\.?[0-9]+)([KMGTP]?)(I?)B?$", s)
+    if not m:
+        raise ValueError(f"cannot parse size {s!r}")
+    val, pfx, iec = float(m.group(1)), m.group(2), m.group(3) == "I"
+    step = 1024.0 if iec else 1000.0
+    return int(val * step ** {"": 0, "K": 1, "M": 2, "G": 3, "T": 4, "P": 5}[pfx])
+
+
+def parse_counter(raw):
+    """systemd reports an unset counter as '[not set]' or as UINT64_MAX."""
+    if raw is None or raw.strip() in UNSET:
+        return None
+    try:
+        v = int(raw.strip())
+    except ValueError:
+        return None
+    return None if v == UINT64_MAX else v
+
+
+def bar(frac, width=12):
+    frac = 0.0 if frac < 0 else (1.0 if frac > 1 else frac)
+    filled = int(round(frac * width))
+    return "█" * filled + "░" * (width - filled)
+
+
+def glob_match(name, patterns):
+    import fnmatch
+    return any(fnmatch.fnmatch(name, p) for p in patterns)
+
+
+# --------------------------------------------------------------------------
+# config
+# --------------------------------------------------------------------------
+
+DEFAULT_CONFIG = {
+    "interfaces": "",        # blank = autodetect from the default route
+    "budget": "",            # e.g. 2TB; blank disables projection
+    "cycle_day": "1",        # billing period starts on this day of month
+    "retention_months": "13",
+    "exclude": "",           # comma separated unit globs, e.g. user@*.service
+}
+
+
+def load_config(path=CONFIG_PATH):
+    cp = configparser.ConfigParser()
+    cp.read_dict({"nettally": DEFAULT_CONFIG})
+    try:
+        cp.read(path)
+    except configparser.Error as e:
+        die(f"bad config {path}: {e}")
+    c = dict(cp["nettally"])
+    c["interfaces"] = [x.strip() for x in c["interfaces"].split(",") if x.strip()]
+    c["exclude"] = [x.strip() for x in c["exclude"].split(",") if x.strip()]
+    try:
+        c["budget_bytes"] = parse_size(c["budget"])
+    except ValueError as e:
+        die(str(e))
+    c["cycle_day"] = max(1, min(28, int(c["cycle_day"] or 1)))
+    c["retention_months"] = int(c["retention_months"] or 13)
+    return c
+
+
+# --------------------------------------------------------------------------
+# collectors -- each returns [(source, name, rx_cumulative, tx_cumulative), ...]
+# --------------------------------------------------------------------------
+
+def default_interfaces():
+    """Interfaces carrying a default route; these are what the provider bills."""
+    ifs = []
+    try:
+        with open("/proc/net/route") as f:
+            next(f, None)
+            for line in f:
+                p = line.split()
+                if len(p) > 2 and p[1] == "00000000" and p[0] != "lo":
+                    ifs.append(p[0])
+    except OSError:
+        pass
+    if not ifs:
+        # last resort: first physical looking interface
+        try:
+            for n in sorted(os.listdir("/sys/class/net")):
+                if n == "lo" or os.path.isdir(f"/sys/class/net/{n}/bridge"):
+                    continue
+                if os.path.exists(f"/sys/class/net/{n}/device"):
+                    ifs.append(n)
+                    break
+        except OSError:
+            pass
+    return sorted(set(ifs))
+
+
+def detect_bridges():
+    """Bridges carry container and VM traffic that no systemd unit owns."""
+    out = []
+    try:
+        for n in sorted(os.listdir("/sys/class/net")):
+            if os.path.isdir(f"/sys/class/net/{n}/bridge"):
+                out.append(n)
+    except OSError:
+        pass
+    return out
+
+
+def collect_interfaces(ifaces):
+    out = []
+    for name in ifaces:
+        base = f"/sys/class/net/{name}/statistics"
+        try:
+            with open(f"{base}/rx_bytes") as f:
+                rx = int(f.read())
+            with open(f"{base}/tx_bytes") as f:
+                tx = int(f.read())
+        except (OSError, ValueError):
+            continue
+        out.append(("iface", name, rx, tx))
+    return out
+
+
+def list_units():
+    rc, out, _ = run(["systemctl", "list-units", "--type=service", "--type=scope",
+                      "--state=active", "--no-legend", "--plain", "--no-pager"])
+    if rc != 0:
+        return []
+    names = []
+    for line in out.splitlines():
+        parts = line.split()
+        if parts and (parts[0].endswith(".service") or parts[0].endswith(".scope")):
+            names.append(parts[0])
+    return names
+
+
+def collect_units(exclude=()):
+    """Per-unit counters from systemd IPAccounting. Units without it are skipped."""
+    names = [n for n in list_units() if not glob_match(n, exclude)]
+    if not names:
+        return []
+    rc, out, _ = run(["systemctl", "show", "--no-pager",
+                      "-p", "Id", "-p", "IPIngressBytes", "-p", "IPEgressBytes"] + names)
+    if rc != 0:
+        return []
+    res = []
+    for block in out.split("\n\n"):
+        d = {}
+        for line in block.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                d[k] = v
+        uid = d.get("Id")
+        rx = parse_counter(d.get("IPIngressBytes"))
+        tx = parse_counter(d.get("IPEgressBytes"))
+        if not uid or rx is None or tx is None:
+            continue
+        res.append(("unit", uid, rx, tx))
+    return res
+
+
+def collect_nft():
+    """Bridge counters from our own nftables table, if setup installed one."""
+    if not shutil.which("nft"):
+        return []
+    rc, out, _ = run(["nft", "-j", "list", "counters", "table", "inet", NFT_TABLE])
+    if rc != 0 or not out.strip():
+        return []
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return []
+    pairs = {}
+    for item in data.get("nftables", []):
+        c = item.get("counter")
+        if not isinstance(c, dict) or "name" not in c:
+            continue
+        name = c["name"]
+        if name.endswith("_in"):
+            label, key = name[:-3], "rx"
+        elif name.endswith("_out"):
+            label, key = name[:-4], "tx"
+        else:
+            continue
+        pairs.setdefault(label, {})[key] = int(c.get("bytes", 0))
+    return [("bridge", label, v.get("rx", 0), v.get("tx", 0))
+            for label, v in sorted(pairs.items())]
+
+
+def docker_labels():
+    """Map docker-<id>.scope -> friendly container name, best effort."""
+    if not shutil.which("docker"):
+        return {}
+    rc, out, _ = run(["docker", "ps", "--no-trunc", "--format", "{{.ID}}\t{{.Names}}"])
+    if rc != 0:
+        return {}
+    m = {}
+    for line in out.splitlines():
+        if "\t" in line:
+            cid, cname = line.split("\t", 1)
+            m[f"docker-{cid.strip()}.scope"] = cname.strip()
+    return m
+
+
+def collect_all(cfg):
+    ifaces = cfg["interfaces"] or default_interfaces()
+    samples = []
+    for fn, args in ((collect_interfaces, (ifaces,)),
+                     (collect_units, (cfg["exclude"],)),
+                     (collect_nft, ())):
+        try:
+            samples.extend(fn(*args))
+        except Exception as e:  # a broken collector must not lose the others
+            print(f"nettally: collector {fn.__name__} failed: {e}", file=sys.stderr)
+    return samples
+
+
+# --------------------------------------------------------------------------
+# storage
+# --------------------------------------------------------------------------
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS series (
+  id     INTEGER PRIMARY KEY,
+  source TEXT NOT NULL,
+  name   TEXT NOT NULL,
+  label  TEXT,
+  UNIQUE(source, name)
+);
+CREATE TABLE IF NOT EXISTS state (
+  series_id INTEGER PRIMARY KEY REFERENCES series(id),
+  last_rx   INTEGER NOT NULL,
+  last_tx   INTEGER NOT NULL,
+  updated   INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bucket (
+  series_id INTEGER NOT NULL REFERENCES series(id),
+  hour      INTEGER NOT NULL,
+  rx        INTEGER NOT NULL DEFAULT 0,
+  tx        INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (series_id, hour)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS bucket_hour ON bucket(hour);
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+"""
+
+
+class Store:
+    def __init__(self, path=DB_PATH, create=True):
+        d = os.path.dirname(path)
+        if create and d and not os.path.isdir(d):
+            os.makedirs(d, mode=0o750, exist_ok=True)
+        if not create and not os.path.exists(path):
+            die(f"no database at {path}; run 'nettally setup' first")
+        self.db = sqlite3.connect(path, timeout=10)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA busy_timeout=10000")
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.executescript(SCHEMA)
+        self.db.commit()
+        self._ids = {}
+
+    def series_id(self, source, name):
+        key = (source, name)
+        if key in self._ids:
+            return self._ids[key]
+        cur = self.db.execute("SELECT id FROM series WHERE source=? AND name=?", key)
+        row = cur.fetchone()
+        if row is None:
+            cur = self.db.execute("INSERT INTO series(source, name) VALUES (?,?)", key)
+            sid = cur.lastrowid
+        else:
+            sid = row[0]
+        self._ids[key] = sid
+        return sid
+
+    def set_labels(self, mapping):
+        for name, label in mapping.items():
+            self.db.execute(
+                "UPDATE series SET label=? WHERE source='unit' AND name=? AND "
+                "(label IS NULL OR label<>?)", (label, name, label))
+
+    def accumulate(self, samples, now=None):
+        """Fold cumulative counters into hourly deltas, detecting resets.
+
+        A counter that went backwards means the unit restarted or the host
+        rebooted; in that case the whole new value is the delta. A series seen
+        for the first time only records a baseline, since we cannot know how
+        much it had already transferred before we started watching.
+        """
+        now = int(now if now is not None else time.time())
+        hour = now - (now % HOUR)
+        new, reset = 0, 0
+        for source, name, rx, tx in samples:
+            sid = self.series_id(source, name)
+            row = self.db.execute(
+                "SELECT last_rx, last_tx FROM state WHERE series_id=?", (sid,)).fetchone()
+            if row is None:
+                self.db.execute(
+                    "INSERT INTO state(series_id,last_rx,last_tx,updated) VALUES (?,?,?,?)",
+                    (sid, rx, tx, now))
+                new += 1
+                continue
+            last_rx, last_tx = row
+            if rx < last_rx or tx < last_tx:
+                drx, dtx = rx, tx
+                reset += 1
+            else:
+                drx, dtx = rx - last_rx, tx - last_tx
+            if drx or dtx:
+                self.db.execute(
+                    "INSERT INTO bucket(series_id,hour,rx,tx) VALUES (?,?,?,?) "
+                    "ON CONFLICT(series_id,hour) DO UPDATE SET rx=rx+excluded.rx, "
+                    "tx=tx+excluded.tx", (sid, hour, drx, dtx))
+            self.db.execute(
+                "UPDATE state SET last_rx=?, last_tx=?, updated=? WHERE series_id=?",
+                (rx, tx, now, sid))
+        self.db.execute("INSERT INTO meta(k,v) VALUES ('last_sample',?) "
+                        "ON CONFLICT(k) DO UPDATE SET v=excluded.v", (str(now),))
+        self.db.commit()
+        return new, reset
+
+    def totals(self, start, end):
+        """{(source, name, label): (rx, tx)} over [start, end)."""
+        cur = self.db.execute(
+            "SELECT s.source, s.name, s.label, SUM(b.rx), SUM(b.tx) "
+            "FROM bucket b JOIN series s ON s.id=b.series_id "
+            "WHERE b.hour >= ? AND b.hour < ? "
+            "GROUP BY s.id HAVING SUM(b.rx)+SUM(b.tx) > 0", (start, end))
+        return {(r[0], r[1], r[2]): (r[3] or 0, r[4] or 0) for r in cur}
+
+    def daily(self, start, end):
+        cur = self.db.execute(
+            "SELECT b.hour/86400*86400, SUM(b.rx), SUM(b.tx) FROM bucket b "
+            "JOIN series s ON s.id=b.series_id WHERE s.source='iface' "
+            "AND b.hour >= ? AND b.hour < ? GROUP BY 1 ORDER BY 1", (start, end))
+        return cur.fetchall()
+
+    def meta_get(self, k):
+        row = self.db.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
+        return row[0] if row else None
+
+    def prune(self, months):
+        cutoff = int(time.time()) - months * 31 * 86400
+        cur = self.db.execute("DELETE FROM bucket WHERE hour < ?", (cutoff,))
+        self.db.commit()
+        return cur.rowcount
+
+
+# --------------------------------------------------------------------------
+# time ranges
+# --------------------------------------------------------------------------
+
+def month_bounds(year, month):
+    start = datetime(year, month, 1)
+    end = datetime(year + (month == 12), 1 if month == 12 else month + 1, 1)
+    return int(start.timestamp()), int(end.timestamp())
+
+
+def cycle_bounds(cycle_day, ref=None):
+    """Current billing period for a provider that resets on cycle_day."""
+    ref = ref or datetime.now()
+    if ref.day >= cycle_day:
+        start = ref.replace(day=cycle_day, hour=0, minute=0, second=0, microsecond=0)
+    else:
+        prev = ref.replace(day=1) - timedelta(days=1)
+        start = prev.replace(day=cycle_day, hour=0, minute=0, second=0, microsecond=0)
+    nxt = (start.replace(day=28) + timedelta(days=7)).replace(day=cycle_day,
+                                                              hour=0, minute=0,
+                                                              second=0, microsecond=0)
+    return int(start.timestamp()), int(nxt.timestamp())
+
+
+def resolve_range(args, cfg):
+    if getattr(args, "month", None):
+        m = re.match(r"^(\d{4})-(\d{1,2})$", args.month)
+        if not m:
+            die("--month wants YYYY-MM")
+        return month_bounds(int(m.group(1)), int(m.group(2)))
+    if getattr(args, "days", None):
+        now = int(time.time())
+        return now - args.days * 86400, now + HOUR
+    if getattr(args, "since", None):
+        try:
+            start = int(datetime.strptime(args.since, "%Y-%m-%d").timestamp())
+        except ValueError:
+            die("--since wants YYYY-MM-DD")
+        end = int(time.time()) + HOUR
+        if getattr(args, "until", None):
+            try:
+                end = int(datetime.strptime(args.until, "%Y-%m-%d").timestamp())
+            except ValueError:
+                die("--until wants YYYY-MM-DD")
+        return start, end
+    return cycle_bounds(cfg["cycle_day"])
+
+
+# --------------------------------------------------------------------------
+# reporting
+# --------------------------------------------------------------------------
+
+# Container runtimes give each container its own cgroup scope, so container
+# traffic is seen twice: once by that scope's IPAccounting, and again by the
+# bridge it is forwarded across. Bridge counters are therefore only credited
+# with whatever they saw beyond the container scopes already accounted for.
+CONTAINER_UNIT_RE = re.compile(
+    r"^(docker|libpod|crio|cri-containerd)-[0-9a-fA-F]{4,}\.scope$"
+    r"|^machine-.+\.scope$")
+
+
+def is_container_unit(name):
+    return bool(CONTAINER_UNIT_RE.match(name))
+
+
+def build_report(store, cfg, start, end):
+    totals = store.totals(start, end)
+    groups = {"iface": [], "unit": [], "bridge": []}
+    for (source, name, label), (rx, tx) in totals.items():
+        groups.setdefault(source, []).append(
+            {"name": name, "label": label or name, "rx": rx, "tx": tx})
+    for v in groups.values():
+        v.sort(key=lambda r: r["rx"] + r["tx"], reverse=True)
+
+    def tot(rows, key):
+        return sum(r[key] for r in rows)
+
+    iface_rx, iface_tx = tot(groups["iface"], "rx"), tot(groups["iface"], "tx")
+    unit_rx, unit_tx = tot(groups["unit"], "rx"), tot(groups["unit"], "tx")
+    containers = [r for r in groups["unit"] if is_container_unit(r["name"])]
+    br_rx, br_tx = tot(groups["bridge"], "rx"), tot(groups["bridge"], "tx")
+    res_rx = max(0, br_rx - tot(containers, "rx"))
+    res_tx = max(0, br_tx - tot(containers, "tx"))
+    att_rx, att_tx = unit_rx + res_rx, unit_tx + res_tx
+
+    rep = {
+        "start": start, "end": end,
+        "interfaces": groups["iface"],
+        "units": groups["unit"],
+        "bridges": groups["bridge"],
+        "interface_total": {"rx": iface_rx, "tx": iface_tx},
+        "units_total": {"rx": unit_rx, "tx": unit_tx},
+        "bridge_total": {"rx": br_rx, "tx": br_tx},
+        "bridge_residual": {"rx": res_rx, "tx": res_tx},
+        "attributed": {"rx": att_rx, "tx": att_tx},
+        "unattributed": {"rx": max(0, iface_rx - att_rx),
+                         "tx": max(0, iface_tx - att_tx)},
+        # Attribution above the interface total is not a rounding artefact, it
+        # means something was counted twice. Surfaced rather than clamped away.
+        "over_attributed": {"rx": max(0, att_rx - iface_rx),
+                            "tx": max(0, att_tx - iface_tx)},
+    }
+
+    total = iface_rx + iface_tx
+    now = int(time.time())
+    if cfg["budget_bytes"] and start <= now < end:
+        elapsed = max(1, now - start)
+        span = end - start
+        rep["budget"] = {
+            "limit": cfg["budget_bytes"],
+            "used": total,
+            "projected": int(total * span / elapsed),
+            "period_end": end,
+        }
+    return rep
+
+
+def print_report(rep, iec=False, width=34):
+    s = datetime.fromtimestamp(rep["start"]).strftime("%Y-%m-%d")
+    e = datetime.fromtimestamp(rep["end"]).strftime("%Y-%m-%d")
+    total = rep["interface_total"]["rx"] + rep["interface_total"]["tx"]
+
+    def line(name, rx, tx, frac=None):
+        cell = f"  {name[:width]:<{width}}  ▼ {human(rx, iec):>10}   ▲ {human(tx, iec):>10}"
+        if frac is not None:
+            cell += f"   {bar(frac)} {frac * 100:5.1f}%"
+        print(cell)
+
+    print()
+    print(f"  nettally  {s} → {e}")
+    print()
+    if rep["interfaces"]:
+        print("  INTERFACE (ground truth)")
+        for r in rep["interfaces"]:
+            line(r["name"], r["rx"], r["tx"])
+        print()
+    if rep["units"]:
+        print("  BY UNIT")
+        for r in rep["units"]:
+            frac = (r["rx"] + r["tx"]) / total if total else 0
+            line(r["label"], r["rx"], r["tx"], frac)
+        print()
+    if rep["bridges"]:
+        print("  BY BRIDGE (raw; overlap with container units removed below)")
+        for r in rep["bridges"]:
+            frac = (r["rx"] + r["tx"]) / total if total else 0
+            line(r["name"], r["rx"], r["tx"], frac)
+        print()
+    if rep["interfaces"]:
+        print("  RECONCILIATION")
+        a, u = rep["attributed"], rep["unattributed"]
+        un, res, br = rep["units_total"], rep["bridge_residual"], rep["bridge_total"]
+
+        def frac(d):
+            return (d["rx"] + d["tx"]) / total if total else 0
+
+        line("units", un["rx"], un["tx"], frac(un))
+        if br["rx"] + br["tx"]:
+            line("bridge residual", res["rx"], res["tx"], frac(res))
+        line("attributed", a["rx"], a["tx"], frac(a))
+        line("unattributed", u["rx"], u["tx"], frac(u))
+        over = rep["over_attributed"]
+        if over["rx"] + over["tx"] > total * 0.01:
+            print()
+            print(f"  ⚠ attributed exceeds the interface by "
+                  f"▼ {human(over['rx'], iec)} ▲ {human(over['tx'], iec)} — "
+                  f"something is counted twice.")
+            print("    Usually local services talking over loopback, which "
+                  "systemd counts")
+            print("    but the NIC never sees.")
+        print()
+    if "budget" in rep:
+        b = rep["budget"]
+        pct = b["used"] / b["limit"] * 100 if b["limit"] else 0
+        flag = "  ⚠ over budget" if b["projected"] > b["limit"] else ""
+        pe = datetime.fromtimestamp(b["period_end"]).strftime("%Y-%m-%d")
+        print(f"  BUDGET  {human(b['used'], iec)} of {human(b['limit'], iec)} "
+              f"used ({pct:.0f}%) · projected {human(b['projected'], iec)} by {pe}{flag}")
+        print()
+
+
+# --------------------------------------------------------------------------
+# setup / teardown
+# --------------------------------------------------------------------------
+
+SAMPLE_SERVICE = """\
+[Unit]
+Description=nettally traffic sample
+Documentation=https://github.com/nettally/nettally
+
+[Service]
+Type=oneshot
+ExecStart={exe} sample --quiet
+Nice=10
+IOSchedulingClass=idle
+"""
+
+SAMPLE_TIMER = """\
+[Unit]
+Description=nettally traffic sample timer
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec={interval}s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+"""
+
+NFT_SERVICE = """\
+[Unit]
+Description=nettally nftables counters
+After=network-pre.target nftables.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart={nft} -f {conf}
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def exe_path():
+    return os.path.realpath(sys.argv[0] if os.path.sep in sys.argv[0]
+                            else (shutil.which("nettally") or sys.argv[0]))
+
+
+def cgroup2_ok():
+    return os.path.exists("/sys/fs/cgroup/cgroup.controllers")
+
+
+def systemd_version():
+    rc, out, _ = run(["systemctl", "--version"])
+    m = re.search(r"systemd (\d+)", out)
+    return int(m.group(1)) if m else 0
+
+
+def manager_prop(name):
+    rc, out, _ = run(["systemctl", "show", "--property=" + name, "--value"])
+    return out.strip() if rc == 0 else ""
+
+
+def units_accounting_state():
+    """{unit: bool} for every active service/scope."""
+    names = list_units()
+    if not names:
+        return {}
+    rc, out, _ = run(["systemctl", "show", "--no-pager", "-p", "Id",
+                      "-p", "IPAccounting"] + names)
+    state = {}
+    for block in out.split("\n\n"):
+        d = {}
+        for line in block.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                d[k] = v
+        if d.get("Id"):
+            state[d["Id"]] = d.get("IPAccounting", "no").strip() == "yes"
+    return state
+
+
+def render_nft(bridges):
+    lines = [f"table inet {NFT_TABLE}",
+             f"delete table inet {NFT_TABLE}",
+             f"table inet {NFT_TABLE} {{"]
+    for b in bridges:
+        safe = re.sub(r"[^A-Za-z0-9_]", "_", b)
+        lines.append(f'  counter {safe}_in {{ }}')
+        lines.append(f'  counter {safe}_out {{ }}')
+    lines.append("  chain forward {")
+    lines.append("    type filter hook forward priority -300; policy accept;")
+    for b in bridges:
+        safe = re.sub(r"[^A-Za-z0-9_]", "_", b)
+        # Traffic heading towards the bridge is inbound for whatever sits behind it.
+        lines.append(f'    oifname "{b}" counter name "{safe}_in"')
+        lines.append(f'    iifname "{b}" counter name "{safe}_out"')
+    lines.append("  }")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def write_file(path, content, mode=0o644):
+    d = os.path.dirname(path)
+    if d and not os.path.isdir(d):
+        os.makedirs(d, mode=0o755, exist_ok=True)
+    with open(path, "w") as f:
+        f.write(content)
+    os.chmod(path, mode)
+
+
+def cmd_setup(args, cfg):
+    need_root("setup")
+    exe = exe_path()
+    print(f"nettally {VERSION} setup")
+    print(f"  binary            {exe}")
+
+    if not cgroup2_ok():
+        die("this host is not on the unified cgroup v2 hierarchy; "
+            "systemd IP accounting will not work")
+    sdv = systemd_version()
+    print(f"  systemd           v{sdv}")
+    if sdv and sdv < 235:
+        die("systemd 235+ required for IPAccounting")
+
+    # 1. make IP accounting the default for everything started from now on.
+    write_file(SYSTEMD_DROPIN,
+               "# installed by nettally\n[Manager]\nDefaultIPAccounting=yes\n")
+    run(["systemctl", "daemon-reexec"])
+    print(f"  default           DefaultIPAccounting=yes  ({SYSTEMD_DROPIN})")
+
+    # 2. turn it on for already-running units, without restarting them.
+    #    --runtime keeps this out of /etc; the global default above covers
+    #    them again the next time they start.
+    state = units_accounting_state()
+    missing = [u for u, on in state.items() if not on]
+    turned_on, failed = 0, []
+    for u in missing:
+        rc, _, _ = run(["systemctl", "set-property", "--runtime", u, "IPAccounting=yes"])
+        if rc == 0:
+            turned_on += 1
+        else:
+            failed.append(u)
+    print(f"  running units     {len(state)} active, {turned_on} switched on live"
+          + (f", {len(failed)} refused" if failed else ""))
+
+    # 3. counters for traffic that belongs to no unit: containers, VMs, routing.
+    bridges = detect_bridges()
+    if bridges and shutil.which("nft"):
+        write_file(NFT_CONF, render_nft(bridges))
+        rc, _, err = run([shutil.which("nft"), "-f", NFT_CONF])
+        if rc == 0:
+            write_file(f"{UNIT_DIR}/nettally-nft.service",
+                       NFT_SERVICE.format(nft=shutil.which("nft"), conf=NFT_CONF))
+            run(["systemctl", "enable", "--quiet", "nettally-nft.service"])
+            print(f"  bridges           {', '.join(bridges)} (nftables counters installed)")
+        else:
+            print(f"  bridges           nft load failed: {err.strip()}", file=sys.stderr)
+    elif bridges:
+        print("  bridges           found but nft is missing; container traffic "
+              "will land in 'unattributed'")
+    else:
+        print("  bridges           none found")
+
+    # 4. config, database, timer.
+    if not os.path.exists(CONFIG_PATH):
+        write_file(CONFIG_PATH, "[nettally]\n" + "".join(
+            f"{k} = {v}\n" for k, v in DEFAULT_CONFIG.items()))
+        print(f"  config            {CONFIG_PATH} (created)")
+    else:
+        print(f"  config            {CONFIG_PATH} (kept)")
+
+    store = Store()
+    ifaces = cfg["interfaces"] or default_interfaces()
+    print(f"  interfaces        {', '.join(ifaces) or 'none detected'}")
+
+    write_file(f"{UNIT_DIR}/nettally-sample.service", SAMPLE_SERVICE.format(exe=exe))
+    write_file(f"{UNIT_DIR}/nettally-sample.timer",
+               SAMPLE_TIMER.format(interval=args.interval))
+    run(["systemctl", "daemon-reload"])
+    run(["systemctl", "enable", "--now", "--quiet", "nettally-sample.timer"])
+    print(f"  timer             every {args.interval}s (nettally-sample.timer)")
+
+    n, _ = store.accumulate(collect_all(cfg))
+    print(f"  baseline          {n} series recorded")
+    print()
+    print("  Counting starts now. Nothing before this moment can be recovered.")
+    print("  Check with:  nettally doctor")
+    print("  Report with: nettally report")
+    print()
+    if failed:
+        print(f"  Note: {len(failed)} unit(s) would not take IPAccounting live; they")
+        print("  start counting after their next restart.")
+
+
+def cmd_uninstall(args, cfg):
+    need_root("uninstall")
+    run(["systemctl", "disable", "--now", "--quiet", "nettally-sample.timer"])
+    run(["systemctl", "disable", "--quiet", "nettally-nft.service"])
+    for p in (f"{UNIT_DIR}/nettally-sample.timer",
+              f"{UNIT_DIR}/nettally-sample.service",
+              f"{UNIT_DIR}/nettally-nft.service",
+              SYSTEMD_DROPIN):
+        if os.path.exists(p):
+            os.remove(p)
+            print(f"  removed {p}")
+    if shutil.which("nft"):
+        run([shutil.which("nft"), "delete", "table", "inet", NFT_TABLE])
+    run(["systemctl", "daemon-reload"])
+    run(["systemctl", "daemon-reexec"])
+    if args.purge:
+        for p in (DB_PATH, DB_PATH + "-wal", DB_PATH + "-shm", NFT_CONF, CONFIG_PATH):
+            if os.path.exists(p):
+                os.remove(p)
+                print(f"  removed {p}")
+    else:
+        print(f"  kept history at {DB_PATH} (use --purge to delete)")
+    print("  Units keep IPAccounting until their next restart; that is harmless.")
+
+
+# --------------------------------------------------------------------------
+# commands
+# --------------------------------------------------------------------------
+
+def cmd_sample(args, cfg):
+    store = Store()
+    samples = collect_all(cfg)
+    if any(s[1].startswith("docker-") for s in samples if s[0] == "unit"):
+        try:
+            store.set_labels(docker_labels())
+        except Exception:
+            pass
+    new, reset = store.accumulate(samples)
+    last_prune = int(store.meta_get("last_prune") or 0)
+    if time.time() - last_prune > 86400:
+        store.prune(cfg["retention_months"])
+        store.db.execute("INSERT INTO meta(k,v) VALUES ('last_prune',?) "
+                         "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                         (str(int(time.time())),))
+        store.db.commit()
+    if not args.quiet:
+        print(f"sampled {len(samples)} series ({new} new, {reset} reset)")
+
+
+def cmd_report(args, cfg):
+    store = Store(create=False)
+    start, end = resolve_range(args, cfg)
+    rep = build_report(store, cfg, start, end)
+    if args.json:
+        print(json.dumps(rep, indent=2))
+        return
+    print_report(rep, iec=args.iec)
+    last = store.meta_get("last_sample")
+    if last:
+        age = int(time.time()) - int(last)
+        if age > 900:
+            print(f"  ⚠ last sample was {age // 60} minutes ago; "
+                  f"is nettally-sample.timer running?\n")
+
+
+def cmd_top(args, cfg):
+    prev = {(s[0], s[1]): (s[2], s[3]) for s in collect_all(cfg)}
+    labels = docker_labels()
+    for i in range(args.count):
+        time.sleep(args.interval)
+        cur = {(s[0], s[1]): (s[2], s[3]) for s in collect_all(cfg)}
+        rows = []
+        for key, (rx, tx) in cur.items():
+            if key not in prev:
+                continue
+            prx, ptx = prev[key]
+            drx = (rx - prx) if rx >= prx else rx
+            dtx = (tx - ptx) if tx >= ptx else tx
+            if drx + dtx == 0:
+                continue
+            name = labels.get(key[1], key[1])
+            rows.append((key[0], name, drx / args.interval, dtx / args.interval))
+        rows.sort(key=lambda r: r[2] + r[3], reverse=True)
+        print(f"\n  nettally top · {args.interval}s window · "
+              f"{datetime.now().strftime('%H:%M:%S')}\n")
+        print(f"  {'SOURCE':<7} {'NAME':<38} {'IN/s':>12} {'OUT/s':>12}")
+        for src, name, rrx, rtx in rows[:args.limit]:
+            print(f"  {src:<7} {name[:38]:<38} {human(rrx, args.iec) + '/s':>12} "
+                  f"{human(rtx, args.iec) + '/s':>12}")
+        if not rows:
+            print("  (no traffic in this window)")
+        prev = cur
+
+
+def cmd_doctor(args, cfg):
+    ok, warn = "  ✓", "  ✗"
+    failures = []
+
+    def check(good, msg):
+        print(f"{ok if good else warn} {msg}")
+        if not good:
+            failures.append(msg)
+        return good
+
+    print("\n  nettally doctor\n")
+    check(cgroup2_ok(), "cgroup v2 unified hierarchy")
+    sdv = systemd_version()
+    check(sdv >= 235, f"systemd v{sdv} (235+ needed for IPAccounting)")
+    dflt = manager_prop("DefaultIPAccounting")
+    check(dflt == "yes", f"DefaultIPAccounting = {dflt or 'unknown'}")
+
+    state = units_accounting_state()
+    on = sum(1 for v in state.values() if v)
+    check(on > 0, f"IPAccounting active on {on}/{len(state)} running units")
+    if on < len(state):
+        off = [u for u, v in state.items() if not v]
+        print(f"      not counted: {', '.join(off[:6])}"
+              + (f" (+{len(off) - 6} more)" if len(off) > 6 else ""))
+
+    ifaces = cfg["interfaces"] or default_interfaces()
+    check(bool(ifaces), f"billed interfaces: {', '.join(ifaces) or 'NONE DETECTED'}")
+
+    bridges = detect_bridges()
+    nft_series = collect_nft()
+    if bridges:
+        check(bool(nft_series),
+              f"nftables counters for {', '.join(bridges)}"
+              + ("" if nft_series else "  <- container traffic is invisible"))
+    else:
+        print("  · no bridges on this host, nothing forwarded to account for")
+
+    rc, out, _ = run(["systemctl", "is-active", "nettally-sample.timer"])
+    check(out.strip() == "active", f"sample timer is {out.strip() or 'missing'}")
+
+    if not os.path.exists(DB_PATH):
+        check(False, f"database {DB_PATH} does not exist (run setup)")
+        sys.exit(1)
+    store = Store(create=False)
+    last = store.meta_get("last_sample")
+    age = int(time.time()) - int(last) if last else None
+    check(age is not None and age < 900,
+          f"last sample {age // 60 if age is not None else '?'} minutes ago")
+    nser = store.db.execute("SELECT COUNT(*) FROM series").fetchone()[0]
+    nbuc = store.db.execute("SELECT COUNT(*) FROM bucket").fetchone()[0]
+    span = store.db.execute("SELECT MIN(hour), MAX(hour) FROM bucket").fetchone()
+    size = os.path.getsize(DB_PATH)
+    print(f"  · {nser} series, {nbuc} hourly buckets, {human(size)} on disk")
+    if span and span[0]:
+        print(f"  · history {datetime.fromtimestamp(span[0]):%Y-%m-%d} → "
+              f"{datetime.fromtimestamp(span[1]):%Y-%m-%d}")
+
+    now = int(time.time())
+    rep = build_report(store, cfg, now - 86400, now + HOUR)
+    tot = rep["interface_total"]["rx"] + rep["interface_total"]["tx"]
+    un = rep["unattributed"]["rx"] + rep["unattributed"]["tx"]
+    if tot:
+        pct = un / tot * 100
+        good = pct < 15
+        print(f"{ok if good else warn} last 24h unattributed {pct:.1f}% "
+              f"({human(un)} of {human(tot)})")
+        if not good:
+            failures.append("unattributed share")
+            print("      a few percent is normal (L2 headers, GSO); a large share")
+            print("      means real traffic has no owner - check containers, "
+                  "tunnels, kernel forwarding")
+    print()
+    if failures:
+        # non-zero so this is usable from a monitoring check
+        print(f"  {len(failures)} check(s) failed\n")
+        sys.exit(1)
+
+
+def cmd_prune(args, cfg):
+    store = Store(create=False)
+    n = store.prune(args.months or cfg["retention_months"])
+    store.db.execute("VACUUM")
+    print(f"pruned {n} buckets, database now {human(os.path.getsize(DB_PATH))}")
+
+
+# --------------------------------------------------------------------------
+# cli
+# --------------------------------------------------------------------------
+
+def add_range_args(p):
+    p.add_argument("--month", help="calendar month, YYYY-MM")
+    p.add_argument("--days", type=int, help="the last N days")
+    p.add_argument("--since", help="start date, YYYY-MM-DD")
+    p.add_argument("--until", help="end date, YYYY-MM-DD")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="nettally",
+        description="per-service network traffic accounting for systemd hosts")
+    ap.add_argument("--version", action="version", version=f"nettally {VERSION}")
+    ap.add_argument("--config", default=CONFIG_PATH, help="config file path")
+    ap.add_argument("--iec", action="store_true",
+                    help="use GiB/TiB instead of GB/TB")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("setup", help="enable accounting and install the timer")
+    p.add_argument("--interval", type=int, default=60,
+                   help="seconds between samples (default 60)")
+    p.set_defaults(fn=cmd_setup)
+
+    p = sub.add_parser("sample", help="take one sample (run by the timer)")
+    p.add_argument("--quiet", action="store_true")
+    p.set_defaults(fn=cmd_sample)
+
+    p = sub.add_parser("report", help="who used the traffic")
+    add_range_args(p)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_report)
+
+    p = sub.add_parser("top", help="live per-unit rates")
+    p.add_argument("--interval", type=int, default=5, help="window seconds")
+    p.add_argument("--count", type=int, default=1, help="how many windows")
+    p.add_argument("--limit", type=int, default=15, help="rows to show")
+    p.set_defaults(fn=cmd_top)
+
+    p = sub.add_parser("doctor", help="check that everything is actually counting")
+    p.set_defaults(fn=cmd_doctor)
+
+    p = sub.add_parser("prune", help="drop history older than the retention window")
+    p.add_argument("--months", type=int)
+    p.set_defaults(fn=cmd_prune)
+
+    p = sub.add_parser("uninstall", help="remove timer, counters and settings")
+    p.add_argument("--purge", action="store_true", help="also delete the database")
+    p.set_defaults(fn=cmd_uninstall)
+
+    args = ap.parse_args(argv)
+    if not hasattr(args, "iec"):
+        args.iec = False
+    cfg = load_config(args.config)
+    try:
+        args.fn(args, cfg)
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BrokenPipeError:
+        sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()
