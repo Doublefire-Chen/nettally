@@ -81,9 +81,36 @@ class StoreCase(unittest.TestCase):
 
 class TestAccumulate(StoreCase):
     def test_first_sighting_is_baseline_only(self):
-        """We cannot know what a unit transferred before we started watching."""
+        """On the very first sample, running units carry counters that predate
+        us; crediting them would import traffic we never measured."""
         self.store.accumulate([("unit", "a.service", 5000, 9000)], self.t0)
         self.assertEqual(self.totals("a.service"), (0, 0))
+
+    def test_unit_appearing_later_is_credited_in_full(self):
+        """A unit we have never seen before started after we began watching, so
+        its counter began at zero. Without this, a container that does all its
+        traffic before the next sample is recorded as zero."""
+        self.store.accumulate([("iface", "eth0", 0, 0)], self.t0)
+        self.store.accumulate([("iface", "eth0", 100, 100),
+                               ("unit", "burst.service", 37_980_869, 80_960)],
+                              self.t0 + 60)
+        self.assertEqual(self.totals("burst.service"), (37_980_869, 80_960))
+
+    def test_late_interface_is_still_baseline_only(self):
+        """NIC counters date from boot, not from when we noticed the link."""
+        self.store.accumulate([("iface", "eth0", 0, 0)], self.t0)
+        self.store.accumulate([("iface", "eth0", 100, 100),
+                               ("iface", "eth1", 999_999, 999_999)], self.t0 + 60)
+        self.assertEqual(self.totals("eth1", "iface"), (0, 0))
+
+    def test_late_unit_with_zero_counter_makes_no_bucket(self):
+        self.store.accumulate([("iface", "eth0", 0, 0)], self.t0)
+        self.store.accumulate([("iface", "eth0", 100, 100),
+                               ("unit", "idle.service", 0, 0)], self.t0 + 60)
+        self.assertEqual(
+            self.store.db.execute(
+                "SELECT COUNT(*) FROM bucket b JOIN series s ON s.id=b.series_id "
+                "WHERE s.name='idle.service'").fetchone()[0], 0)
 
     def test_normal_delta(self):
         self.store.accumulate([("unit", "a.service", 1000, 2000)], self.t0)

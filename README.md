@@ -58,6 +58,10 @@ samples. Measured against a known 25,234,146-byte download, systemd's counter
 read 25,376,364 bytes — **0.56% high**, which is the TCP/IP header overhead that
 IP-layer accounting is supposed to include.
 
+Container attribution is verified too: a Docker container that pulled 38 MB was
+credited to its own `docker-*.scope`, labelled with the container name, and
+de-duplicated against the `docker0` bridge counter that saw the same packets.
+
 After installing, run `nettally doctor`. It tells you what is not counting yet
 and why.
 
@@ -141,10 +145,12 @@ Honest numbers matter more than pretty ones, so:
   is missed. Bounded by the sample interval.
 - **Non-systemd processes are not attributed** unless they cross a counted
   bridge. Anything started outside a unit lands in `unattributed`.
-- **Short-lived units are under-counted.** A one-shot that starts and exits
-  between two samples releases its cgroup, systemd reports `[no data]`, and its
-  traffic lands in `unattributed`. `unattended-upgrades` pulling packages is the
-  common case.
+- **A unit that starts *and exits* between two samples is missed entirely.** Its
+  cgroup is released, systemd reports `[no data]`, and the traffic lands in
+  `unattributed`. A unit still alive at the next sample is credited in full,
+  including everything it moved before that sample — so a container that bursts
+  38 MB in three seconds is captured, but a one-shot that finishes inside the
+  sample interval is not.
 - **Login and session scopes** are counted only from the next login onward.
 
 ## Configuration
@@ -177,7 +183,7 @@ sudo nettally uninstall --purge  # deletes it too
 ## Development
 
 ```sh
-make test   # 38 tests, stdlib unittest, no server needed
+make test   # 41 tests, stdlib unittest, no server needed
 make demo   # simulate a month including restarts, print a report
 make lint
 ```

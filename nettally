@@ -377,6 +377,13 @@ class Store:
         """
         now = int(now if now is not None else time.time())
         hour = now - (now % HOUR)
+        # On the very first sample everything already running carries counters
+        # that predate us; crediting those would import traffic we never saw.
+        # After that, a unit we have never seen before must have started since
+        # the last sample, so its counter began at zero and the whole value is
+        # ours. Without this a short-lived unit that does all its work between
+        # starting and the next sample is recorded as zero.
+        first_run = self.meta_get("last_sample") is None
         new, reset = 0, 0
         for source, name, rx, tx in samples:
             sid = self.series_id(source, name)
@@ -387,6 +394,15 @@ class Store:
                     "INSERT INTO state(series_id,last_rx,last_tx,updated) VALUES (?,?,?,?)",
                     (sid, rx, tx, now))
                 new += 1
+                # Interfaces and bridges are long lived and their counters date
+                # from boot, so only units get the newly-started treatment.
+                if first_run or source != "unit" or not (rx or tx):
+                    continue
+                drx, dtx = rx, tx
+                self.db.execute(
+                    "INSERT INTO bucket(series_id,hour,rx,tx) VALUES (?,?,?,?) "
+                    "ON CONFLICT(series_id,hour) DO UPDATE SET rx=rx+excluded.rx, "
+                    "tx=tx+excluded.tx", (sid, hour, drx, dtx))
                 continue
             last_rx, last_tx = row
             if rx < last_rx or tx < last_tx:
