@@ -69,6 +69,8 @@ and why.
 
 Counting starts at install. **Nothing before that moment can be recovered** —
 the kernel does not keep this history, so no tool can produce it after the fact.
+If your provider has already billed traffic for the current period, declare it
+with `nettally backfill` so the budget is not understated.
 
 ## Use
 
@@ -79,7 +81,23 @@ nettally report --days 7
 nettally report --json           # for scripts
 nettally top                     # live per-unit rates, 5s window
 nettally doctor                  # verify everything is actually counting
+nettally backfill 1GB            # declare traffic billed before install
 ```
+
+Installing mid-period means `used` starts below what the provider has already
+billed. If you know the shortfall, declare it:
+
+```sh
+nettally backfill 1GB                    # direction unknown, counts toward budget
+nettally backfill --rx 600MB --tx 400MB  # if you know the split
+nettally backfill 1GB --replace          # correct an earlier declaration
+nettally backfill --clear                # remove it
+```
+
+It is stored as its own series, printed in a separate **BEFORE NETTALLY
+(declared, not measured)** block, and never mixed into the measured interface
+totals or the attribution maths. The budget counts it once and does not
+extrapolate it, since it already happened.
 
 ## Why it needs to exist
 
@@ -185,7 +203,7 @@ sudo nettally uninstall --purge  # deletes it too
 ## Development
 
 ```sh
-make test   # 41 tests, stdlib unittest, no server needed
+make test   # 48 tests, stdlib unittest, no server needed
 make demo   # simulate a month including restarts, print a report
 make lint
 ```

@@ -542,7 +542,7 @@ def is_container_unit(name):
 
 def build_report(store, cfg, start, end):
     totals = store.totals(start, end)
-    groups = {"iface": [], "unit": [], "bridge": []}
+    groups = {"iface": [], "unit": [], "bridge": [], "prior": []}
     for (source, name, label), (rx, tx) in totals.items():
         groups.setdefault(source, []).append(
             {"name": name, "label": label or name, "rx": rx, "tx": tx})
@@ -552,6 +552,7 @@ def build_report(store, cfg, start, end):
     def tot(rows, key):
         return sum(r[key] for r in rows)
 
+    prior_rx, prior_tx = tot(groups.get("prior", []), "rx"), tot(groups.get("prior", []), "tx")
     iface_rx, iface_tx = tot(groups["iface"], "rx"), tot(groups["iface"], "tx")
     unit_rx, unit_tx = tot(groups["unit"], "rx"), tot(groups["unit"], "tx")
     containers = [r for r in groups["unit"] if is_container_unit(r["name"])]
@@ -565,7 +566,12 @@ def build_report(store, cfg, start, end):
         "interfaces": groups["iface"],
         "units": groups["unit"],
         "bridges": groups["bridge"],
+        "priors": groups["prior"],
+        "prior_total": {"rx": prior_rx, "tx": prior_tx},
         "interface_total": {"rx": iface_rx, "tx": iface_tx},
+        # What the provider bills: what we measured, plus what was declared to
+        # have happened before we were watching.
+        "period_total": {"rx": iface_rx + prior_rx, "tx": iface_tx + prior_tx},
         "units_total": {"rx": unit_rx, "tx": unit_tx},
         "bridge_total": {"rx": br_rx, "tx": br_tx},
         "bridge_residual": {"rx": res_rx, "tx": res_tx},
@@ -579,6 +585,7 @@ def build_report(store, cfg, start, end):
     }
 
     total = iface_rx + iface_tx
+    billable = total + prior_rx + prior_tx
     now = int(time.time())
     if cfg["budget_bytes"] and start <= now < end:
         first = store.first_hour(start, end)
@@ -587,8 +594,10 @@ def build_report(store, cfg, start, end):
         span = end - start
         rep["budget"] = {
             "limit": cfg["budget_bytes"],
-            "used": total,
-            "projected": int(total * span / elapsed),
+            "used": billable,
+            # Only the measured part extrapolates; declared history is a fixed
+            # amount that already happened and must not be projected forward.
+            "projected": int(prior_rx + prior_tx + total * span / elapsed),
             "period_end": end,
             "observed_from": basis,
             "observed_seconds": elapsed,
@@ -616,6 +625,16 @@ def print_report(rep, iec=False, width=34):
         for r in rep["interfaces"]:
             line(r["name"], r["rx"], r["tx"])
         print()
+    if rep["priors"]:
+        print("  BEFORE NETTALLY (declared, not measured)")
+        for r in rep["priors"]:
+            if r["label"] == "unsplit":
+                amount = human(r["rx"] + r["tx"], iec)
+                print(f"  {r['name'][:width]:<{width}}  {'total':>7} {amount:>10}"
+                      "   direction not recorded")
+            else:
+                line(r["name"], r["rx"], r["tx"])
+        print()
     if rep["units"]:
         print("  BY UNIT")
         for r in rep["units"]:
@@ -641,6 +660,10 @@ def print_report(rep, iec=False, width=34):
             line("bridge residual", res["rx"], res["tx"], frac(res))
         line("attributed", a["rx"], a["tx"], frac(a))
         line("unattributed", u["rx"], u["tx"], frac(u))
+        if rep["priors"]:
+            pt = rep["period_total"]
+            print(f"  {'period total (measured + declared)':<{width}}  "
+                  f"▼ {human(pt['rx'], iec):>10}   ▲ {human(pt['tx'], iec):>10}")
         over = rep["over_attributed"]
         if over["rx"] + over["tx"] > total * 0.01:
             print()
@@ -662,10 +685,16 @@ def print_report(rep, iec=False, width=34):
             hours = b["observed_seconds"] / 3600
             since = datetime.fromtimestamp(b["observed_from"]).strftime("%Y-%m-%d %H:%M")
             unit = f"{hours:.1f} hours" if hours < 48 else f"{hours / 24:.1f} days"
-            print(f"          projected from {unit} of data since {since}; the period "
-                  "began before")
-            print("          nettally was installed, so 'used' covers only what was "
-                  "measured")
+            if rep["priors"]:
+                print(f"          projected from {unit} of measurement since {since}, "
+                      "plus the declared")
+                print("          amount above, which is counted once rather than "
+                      "extrapolated")
+            else:
+                print(f"          projected from {unit} of data since {since}; the "
+                      "period began")
+                print("          before nettally was installed, so 'used' covers only "
+                      "what was measured")
         print()
 
 
@@ -1086,6 +1115,75 @@ def cmd_doctor(args, cfg):
         sys.exit(1)
 
 
+def cmd_backfill(args, cfg):
+    """Record traffic that the provider billed but nettally was not yet running
+    to see. Kept as its own series so it is never confused with a measurement."""
+    store = Store(create=False)
+    try:
+        rx = parse_size(args.rx) or 0
+        tx = parse_size(args.tx) or 0
+        total = parse_size(args.total) or 0
+    except ValueError as e:
+        die(str(e))
+
+    start, end = resolve_range(args, cfg)
+    if args.at:
+        try:
+            at = int(datetime.strptime(args.at, "%Y-%m-%d").timestamp())
+        except ValueError:
+            die("--at wants YYYY-MM-DD")
+    else:
+        at = start
+    hour = at - (at % HOUR)
+    sid = store.series_id("prior", "pre-install")
+    row = store.db.execute(
+        "SELECT rx, tx FROM bucket WHERE series_id=? AND hour=?", (sid, hour)).fetchone()
+
+    if args.clear:
+        store.db.execute("DELETE FROM bucket WHERE series_id=? AND hour=?", (sid, hour))
+        store.db.commit()
+        print(f"cleared the declared entry for {datetime.fromtimestamp(hour):%Y-%m-%d}"
+              + (f" ({human(row[0] + row[1])})" if row else " (there was none)"))
+        return
+
+    if not (rx or tx or total):
+        die("give an amount: 'nettally backfill 1GB', or --rx 600MB --tx 400MB")
+    if total and (rx or tx):
+        die("give either a total or an --rx/--tx split, not both")
+    if total:
+        # Only the sum is billed, and inventing a direction would be a lie, so
+        # the report shows this as a total and says the direction is unknown.
+        rx, tx = total, 0
+    label = "unsplit" if total else "split"
+
+    if row and not (args.replace or args.add):
+        die(f"a declared entry already exists for "
+            f"{datetime.fromtimestamp(hour):%Y-%m-%d}: {human(row[0] + row[1])}. "
+            "Use --replace to overwrite it, --add to add to it, or --clear to remove it.")
+
+    if args.add and row:
+        store.db.execute(
+            "UPDATE bucket SET rx=rx+?, tx=tx+? WHERE series_id=? AND hour=?",
+            (rx, tx, sid, hour))
+    else:
+        store.db.execute(
+            "INSERT INTO bucket(series_id,hour,rx,tx) VALUES (?,?,?,?) "
+            "ON CONFLICT(series_id,hour) DO UPDATE SET rx=excluded.rx, tx=excluded.tx",
+            (sid, hour, rx, tx))
+    store.db.execute("UPDATE series SET label=? WHERE id=?", (label, sid))
+    store.db.commit()
+
+    new = store.db.execute(
+        "SELECT rx, tx FROM bucket WHERE series_id=? AND hour=?", (sid, hour)).fetchone()
+    where = datetime.fromtimestamp(hour).strftime("%Y-%m-%d %H:00")
+    if label == "unsplit":
+        print(f"declared {human(new[0] + new[1])} of pre-install traffic at {where}")
+    else:
+        print(f"declared ▼ {human(new[0])} ▲ {human(new[1])} "
+              f"of pre-install traffic at {where}")
+    print("It is reported separately from measurements and counts towards the budget.")
+
+
 def cmd_prune(args, cfg):
     store = Store(create=False)
     n = store.prune(args.months or cfg["retention_months"])
@@ -1136,6 +1234,18 @@ def main(argv=None):
 
     p = sub.add_parser("doctor", help="check that everything is actually counting")
     p.set_defaults(fn=cmd_doctor)
+
+    p = sub.add_parser("backfill",
+                       help="declare traffic from before nettally was installed")
+    p.add_argument("total", nargs="?", help="amount billed, e.g. 1GB (direction unknown)")
+    p.add_argument("--rx", help="inbound amount, if you know the split")
+    p.add_argument("--tx", help="outbound amount, if you know the split")
+    p.add_argument("--at", help="place it on this date (default: start of the period)")
+    p.add_argument("--replace", action="store_true", help="overwrite an existing entry")
+    p.add_argument("--add", action="store_true", help="add to an existing entry")
+    p.add_argument("--clear", action="store_true", help="remove the entry")
+    add_range_args(p)
+    p.set_defaults(fn=cmd_backfill)
 
     p = sub.add_parser("prune", help="drop history older than the retention window")
     p.add_argument("--months", type=int)

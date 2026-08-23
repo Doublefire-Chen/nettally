@@ -316,6 +316,77 @@ class TestAttributionFloor(unittest.TestCase):
         self.assertGreaterEqual(nt.ATTRIBUTION_FLOOR, 1_000_000)
 
 
+class TestDeclaredPriorTraffic(StoreCase):
+    """Traffic the provider billed before nettally existed. It must reach the
+    budget without ever being confused for something nettally measured."""
+
+    def cfg(self, budget=None):
+        c = dict(nt.DEFAULT_CONFIG)
+        c["budget_bytes"] = budget
+        c["cycle_day"] = 1
+        return c
+
+    def seed(self, prior=1_000_000_000):
+        sid = self.store.series_id("prior", "pre-install")
+        self.store.db.execute("UPDATE series SET label='unsplit' WHERE id=?", (sid,))
+        self.store.db.execute(
+            "INSERT INTO bucket(series_id,hour,rx,tx) VALUES (?,?,?,?)",
+            (sid, self.t0, prior, 0))
+        self.store.accumulate([("iface", "eth0", 0, 0), ("unit", "a.service", 0, 0)],
+                              self.t0)
+        self.store.accumulate([("iface", "eth0", 1000, 2000),
+                               ("unit", "a.service", 900, 1900)], self.t0 + 60)
+        self.store.db.commit()
+
+    def test_prior_is_not_folded_into_measured_interface_total(self):
+        self.seed()
+        rep = nt.build_report(self.store, self.cfg(), self.t0, self.t0 + nt.HOUR)
+        self.assertEqual(rep["interface_total"], {"rx": 1000, "tx": 2000})
+        self.assertEqual(rep["prior_total"], {"rx": 1_000_000_000, "tx": 0})
+        self.assertEqual(rep["period_total"], {"rx": 1_000_001_000, "tx": 2000})
+
+    def test_prior_does_not_disturb_attribution(self):
+        """Declared history has no owner and must not become unattributed noise."""
+        self.seed()
+        rep = nt.build_report(self.store, self.cfg(), self.t0, self.t0 + nt.HOUR)
+        self.assertEqual(rep["attributed"], {"rx": 900, "tx": 1900})
+        self.assertEqual(rep["unattributed"], {"rx": 100, "tx": 100})
+        self.assertEqual(rep["over_attributed"], {"rx": 0, "tx": 0})
+
+    def test_budget_counts_declared_traffic(self):
+        import time as _t
+        now = int(_t.time())
+        start = (now - 86400) // nt.HOUR * nt.HOUR
+        end = start + 10 * 86400
+        sid = self.store.series_id("prior", "pre-install")
+        self.store.db.execute("UPDATE series SET label='unsplit' WHERE id=?", (sid,))
+        self.store.db.execute(
+            "INSERT INTO bucket(series_id,hour,rx,tx) VALUES (?,?,?,?)",
+            (sid, start, 1_000_000_000, 0))
+        self.store.accumulate([("iface", "eth0", 0, 0)], start)
+        self.store.accumulate([("iface", "eth0", 5_000_000, 0)], start + 3600)
+        self.store.db.commit()
+        rep = nt.build_report(self.store, self.cfg(budget=10_000_000_000), start, end)
+        self.assertEqual(rep["budget"]["used"], 1_005_000_000)
+        # the declared gigabyte already happened: it is added once, never
+        # extrapolated across the remaining nine days
+        self.assertLess(rep["budget"]["projected"], 1_060_000_000)
+        self.assertGreater(rep["budget"]["projected"], 1_000_000_000)
+
+    def test_report_labels_it_as_declared(self):
+        self.seed()
+        rep = nt.build_report(self.store, self.cfg(), self.t0, self.t0 + nt.HOUR)
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            nt.print_report(rep)
+        out = buf.getvalue()
+        self.assertIn("BEFORE NETTALLY", out)
+        self.assertIn("direction not recorded", out)
+        self.assertIn("period total", out)
+
+
 class TestNftRendering(unittest.TestCase):
     def test_render_has_both_directions(self):
         conf = nt.render_nft(["docker0", "br-1a2b"])
