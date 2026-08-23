@@ -1,5 +1,7 @@
 # nettally
 
+[![tests](https://github.com/Doublefire-Chen/nettally/actions/workflows/test.yml/badge.svg)](https://github.com/Doublefire-Chen/nettally/actions/workflows/test.yml)
+
 **Which program ate my monthly bandwidth?**
 
 Every Linux bandwidth tool answers *what is happening right now*. `nethogs`,
@@ -47,7 +49,7 @@ git clone https://github.com/Doublefire-Chen/nettally && cd nettally
 sudo make install
 ```
 
-Requirements: **systemd 235+**, **cgroup v2**, **python3**. That is Debian 12+,
+Requirements: **systemd 235+**, **cgroup v2**, **python3 3.9+**. That is Debian 12+,
 Ubuntu 22.04+, Fedora 31+, RHEL 9+, Arch — anything modern. There are no
 packages to install, no pip, no venv, no compiler, and no daemon. One Python
 file and a systemd timer.
