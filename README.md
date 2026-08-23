@@ -161,4 +161,4 @@ make demo   # simulate a month including restarts, print a report
 make lint
 ```
 
-MIT licensed.
+GPL-3.0-or-later. See [LICENSE](LICENSE).
