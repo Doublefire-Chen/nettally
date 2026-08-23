@@ -52,6 +52,15 @@ Ubuntu 22.04+, Fedora 31+, RHEL 9+, Arch — anything modern. There are no
 packages to install, no pip, no venv, no compiler, and no daemon. One Python
 file and a systemd timer.
 
+Verified on Debian 13.6, systemd 257, kernel 6.12, on a 1 vCPU / 948 MB VPS:
+one sample costs **0.165 s and 16 MB peak RSS**, and nothing is resident between
+samples. Measured against a known 25,234,146-byte download, systemd's counter
+read 25,376,364 bytes — **0.56% high**, which is the TCP/IP header overhead that
+IP-layer accounting is supposed to include.
+
+After installing, run `nettally doctor`. It tells you what is not counting yet
+and why.
+
 Counting starts at install. **Nothing before that moment can be recovered** —
 the kernel does not keep this history, so no tool can produce it after the fact.
 
@@ -96,10 +105,17 @@ interface total it says so rather than clamping the number to look tidy.
 | nftables counters | containers, VMs, routed traffic | `forward` hook, one counter pair per bridge |
 | `/sys/class/net` | the billed total | NIC counters, ground truth |
 
-`nettally setup` enables `DefaultIPAccounting=yes` via a drop-in (it does not
-edit distro files), then turns accounting on for already-running units with
-`systemctl set-property --runtime`, which takes effect live — **no service
-restarts required**.
+`nettally setup` enables `DefaultIPAccounting=yes` through a drop-in, so it does
+not edit distro files. Anything started after that counts automatically.
+
+**Units already running when you install it need one restart each.** systemd
+attaches the accounting BPF when it realises a unit's cgroup, and there is no
+way to add it to a live cgroup afterwards — `systemctl set-property --runtime
+<unit> IPAccounting=yes` looks like it should work but actually *detaches*
+accounting on systemd 257, leaving the unit silently uncounted. `setup` prints
+the exact restart command for the units that need it, and deliberately excludes
+login and session units, since restarting those would disconnect you. Until a
+unit is restarted its traffic still shows up, in the `unattributed` row.
 
 Storage is SQLite with hourly buckets: about 5,000 rows and 200 kB per month.
 Nothing is resident between samples; the sampler runs from a timer, does its
@@ -125,6 +141,11 @@ Honest numbers matter more than pretty ones, so:
   is missed. Bounded by the sample interval.
 - **Non-systemd processes are not attributed** unless they cross a counted
   bridge. Anything started outside a unit lands in `unattributed`.
+- **Short-lived units are under-counted.** A one-shot that starts and exits
+  between two samples releases its cgroup, systemd reports `[no data]`, and its
+  traffic lands in `unattributed`. `unattended-upgrades` pulling packages is the
+  common case.
+- **Login and session scopes** are counted only from the next login onward.
 
 ## Configuration
 
@@ -156,7 +177,7 @@ sudo nettally uninstall --purge  # deletes it too
 ## Development
 
 ```sh
-make test   # 35 tests, stdlib unittest, no server needed
+make test   # 38 tests, stdlib unittest, no server needed
 make demo   # simulate a month including restarts, print a report
 make lint
 ```

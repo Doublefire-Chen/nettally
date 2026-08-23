@@ -38,10 +38,6 @@ UNIT_DIR = "/etc/systemd/system"
 UINT64_MAX = (1 << 64) - 1
 HOUR = 3600
 
-# A unit whose counter is unset reports one of these instead of a number.
-UNSET = ("[not set]", "", "-")
-
-
 # --------------------------------------------------------------------------
 # small helpers
 # --------------------------------------------------------------------------
@@ -97,11 +93,16 @@ def parse_size(s):
 
 
 def parse_counter(raw):
-    """systemd reports an unset counter as '[not set]' or as UINT64_MAX."""
-    if raw is None or raw.strip() in UNSET:
+    """Absent counters come back as a bracketed sentinel, and which one depends
+    on the systemd version: '[not set]' when accounting is off, '[no data]' on
+    25x once the cgroup is gone. Older builds use UINT64_MAX instead."""
+    if raw is None:
+        return None
+    raw = raw.strip()
+    if not raw or raw.startswith("["):
         return None
     try:
-        v = int(raw.strip())
+        v = int(raw)
     except ValueError:
         return None
     return None if v == UINT64_MAX else v
@@ -494,6 +495,19 @@ CONTAINER_UNIT_RE = re.compile(
     r"|^machine-.+\.scope$")
 
 
+# Restarting these would log the operator out or kill the session they are
+# typing in. They are transient anyway: the next login gets accounting for free.
+TRANSIENT_UNIT_RE = re.compile(
+    r"^session-\d+\.scope$"
+    r"|^user(-runtime-dir)?@\d+\.service$"
+    r"|^init\.scope$"
+    r"|getty@.*\.service$")
+
+
+def is_transient_unit(name):
+    return bool(TRANSIENT_UNIT_RE.search(name))
+
+
 def is_container_unit(name):
     return bool(CONTAINER_UNIT_RE.match(name))
 
@@ -679,13 +693,21 @@ def manager_prop(name):
     return out.strip() if rc == 0 else ""
 
 
-def units_accounting_state():
-    """{unit: bool} for every active service/scope."""
+def units_state():
+    """{unit: (counting, substate)} for every active service and scope.
+
+    The IPAccounting property cannot be used to decide this. Once
+    DefaultIPAccounting flips to yes, systemd reports IPAccounting=yes for units
+    that were already running and have no BPF attached and no data behind them.
+    Whether a counter actually reads back is the only honest test.
+    """
     names = list_units()
     if not names:
         return {}
     rc, out, _ = run(["systemctl", "show", "--no-pager", "-p", "Id",
-                      "-p", "IPAccounting"] + names)
+                      "-p", "IPIngressBytes", "-p", "SubState"] + names)
+    if rc != 0:
+        return {}
     state = {}
     for block in out.split("\n\n"):
         d = {}
@@ -694,7 +716,8 @@ def units_accounting_state():
                 k, v = line.split("=", 1)
                 d[k] = v
         if d.get("Id"):
-            state[d["Id"]] = d.get("IPAccounting", "no").strip() == "yes"
+            state[d["Id"]] = (parse_counter(d.get("IPIngressBytes")) is not None,
+                              d.get("SubState", "").strip())
     return state
 
 
@@ -750,17 +773,23 @@ def cmd_setup(args, cfg):
     # 2. turn it on for already-running units, without restarting them.
     #    --runtime keeps this out of /etc; the global default above covers
     #    them again the next time they start.
-    state = units_accounting_state()
-    missing = [u for u, on in state.items() if not on]
-    turned_on, failed = 0, []
-    for u in missing:
-        rc, _, _ = run(["systemctl", "set-property", "--runtime", u, "IPAccounting=yes"])
-        if rc == 0:
-            turned_on += 1
-        else:
-            failed.append(u)
-    print(f"  running units     {len(state)} active, {turned_on} switched on live"
-          + (f", {len(failed)} refused" if failed else ""))
+    # systemd installs the accounting BPF when it realises a unit's cgroup, and
+    # the daemon-reexec above does that for most units already running.
+    #
+    # It is tempting to reach for `systemctl set-property --runtime <unit>
+    # IPAccounting=yes` for the rest. Do not: on systemd 257 that detaches
+    # accounting from a running unit rather than enabling it, and the unit stops
+    # counting until its runtime drop-in is removed. Verified the hard way.
+    #
+    # Whatever is left needs a genuine restart, which is the operator's call.
+    time.sleep(1)
+    state = units_state()
+    running = {u: c for u, (c, sub) in state.items() if sub == "running"}
+    counting = sum(1 for c in running.values() if c)
+    stale_all = sorted(u for u, c in running.items() if not c)
+    stale = [u for u in stale_all if not is_transient_unit(u)]
+    transient = [u for u in stale_all if is_transient_unit(u)]
+    print(f"  running units     {counting}/{len(running)} counting")
 
     # 3. counters for traffic that belongs to no unit: containers, VMs, routing.
     bridges = detect_bridges()
@@ -799,16 +828,27 @@ def cmd_setup(args, cfg):
     run(["systemctl", "enable", "--now", "--quiet", "nettally-sample.timer"])
     print(f"  timer             every {args.interval}s (nettally-sample.timer)")
 
-    n, _ = store.accumulate(collect_all(cfg))
-    print(f"  baseline          {n} series recorded")
+    store.accumulate(collect_all(cfg))
+    total = store.db.execute("SELECT COUNT(*) FROM series").fetchone()[0]
+    print(f"  baseline          {total} series tracked")
     print()
     print("  Counting starts now. Nothing before this moment can be recovered.")
     print("  Check with:  nettally doctor")
     print("  Report with: nettally report")
     print()
-    if failed:
-        print(f"  Note: {len(failed)} unit(s) would not take IPAccounting live; they")
-        print("  start counting after their next restart.")
+    if stale:
+        print(f"  {len(stale)} running unit(s) do not count yet. systemd only attaches")
+        print("  accounting when it realises a cgroup, so these need one restart each.")
+        print("  Until then their traffic lands in 'unattributed'.")
+        print()
+        print("    systemctl restart " + " ".join(stale))
+        print()
+        print("  Skip any you would rather not bounce; everything else is unaffected.")
+    if transient:
+        print(f"  {len(transient)} login/session unit(s) are not counted yet either, but")
+        print("  they are transient and the next login picks accounting up on its own.")
+        print("  Restarting them would end the session you are typing in, so they are")
+        print("  deliberately left out of the command above.")
 
 
 def cmd_uninstall(args, cfg):
@@ -922,13 +962,27 @@ def cmd_doctor(args, cfg):
     dflt = manager_prop("DefaultIPAccounting")
     check(dflt == "yes", f"DefaultIPAccounting = {dflt or 'unknown'}")
 
-    state = units_accounting_state()
-    on = sum(1 for v in state.values() if v)
-    check(on > 0, f"IPAccounting active on {on}/{len(state)} running units")
-    if on < len(state):
-        off = [u for u, v in state.items() if not v]
+    state = units_state()
+    running = {u: c for u, (c, sub) in state.items() if sub == "running"}
+    # Login and session units cannot be fixed without disconnecting somebody,
+    # and the next login is counted anyway, so they are not a failure.
+    actionable = {u: c for u, c in running.items() if not is_transient_unit(u)}
+    on = sum(1 for c in actionable.values() if c)
+    check(bool(actionable) and on == len(actionable),
+          f"counting on {on}/{len(actionable)} restartable running units")
+    off = [u for u, c in actionable.items() if not c]
+    if off:
         print(f"      not counted: {', '.join(off[:6])}"
               + (f" (+{len(off) - 6} more)" if len(off) > 6 else ""))
+        print("      these need one restart each before they begin counting:")
+        print("      systemctl restart " + " ".join(off[:6])
+              + (" ..." if len(off) > 6 else ""))
+    tr = [u for u, c in running.items() if not c and is_transient_unit(u)]
+    if tr:
+        print(f"  · {len(tr)} login/session unit(s) uncounted; transient, no action needed")
+    exited = len(state) - len(running)
+    if exited:
+        print(f"  · {exited} exited one-shot unit(s) have no counter, which is normal")
 
     ifaces = cfg["interfaces"] or default_interfaces()
     check(bool(ifaces), f"billed interfaces: {', '.join(ifaces) or 'NONE DETECTED'}")

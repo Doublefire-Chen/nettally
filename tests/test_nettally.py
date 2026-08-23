@@ -44,10 +44,19 @@ class TestFormatting(unittest.TestCase):
 
     def test_parse_counter(self):
         self.assertEqual(nt.parse_counter("12345"), 12345)
-        self.assertIsNone(nt.parse_counter("[not set]"))
+        self.assertEqual(nt.parse_counter(" 42 "), 42)
+        self.assertEqual(nt.parse_counter("0"), 0)
         self.assertIsNone(nt.parse_counter(str(nt.UINT64_MAX)))
         self.assertIsNone(nt.parse_counter(None))
+        self.assertIsNone(nt.parse_counter(""))
         self.assertIsNone(nt.parse_counter("oops"))
+
+    def test_parse_counter_sentinels(self):
+        """Which sentinel appears depends on the systemd version. 257 emits
+        '[no data]' for a unit whose cgroup is gone; missing it silently drops
+        the unit from the report."""
+        for s in ("[not set]", "[no data]", "[not applicable]"):
+            self.assertIsNone(nt.parse_counter(s), s)
 
     def test_bar_clamps(self):
         self.assertEqual(nt.bar(0), "░" * 12)
@@ -304,6 +313,23 @@ class TestContainerDedup(StoreCase):
         rep = nt.build_report(self.store, self.cfg(), self.t0, self.t0 + nt.HOUR)
         self.assertEqual(rep["unattributed"], {"rx": 0, "tx": 0})
         self.assertEqual(rep["over_attributed"], {"rx": 150, "tx": 150})
+
+
+class TestTransientUnits(unittest.TestCase):
+    """Suggesting `systemctl restart session-N.scope` would disconnect the
+    operator running the command, so these must never reach that list."""
+
+    def test_never_offer_to_restart_a_session(self):
+        for name in ("session-34.scope", "user@0.service",
+                     "user-runtime-dir@1000.service", "init.scope",
+                     "getty@tty1.service", "serial-getty@ttyS0.service"):
+            self.assertTrue(nt.is_transient_unit(name), name)
+
+    def test_ordinary_services_are_restartable(self):
+        for name in ("ssh.service", "docker.service", "cron.service",
+                     "qbittorrent-nox.service", "user-session.service",
+                     "nginx.service"):
+            self.assertFalse(nt.is_transient_unit(name), name)
 
 
 class TestLabels(StoreCase):
