@@ -281,6 +281,13 @@ class TestReport(StoreCase):
         self.assertIn("RECONCILIATION", out)
 
 
+class TestAttributionFloor(unittest.TestCase):
+    def test_floor_is_a_sane_size(self):
+        """A fresh install sees a few keepalive bytes; judging the attribution
+        ratio from those would report 100% unattributed and fail doctor."""
+        self.assertGreaterEqual(nt.ATTRIBUTION_FLOOR, 1_000_000)
+
+
 class TestNftRendering(unittest.TestCase):
     def test_render_has_both_directions(self):
         conf = nt.render_nft(["docker0", "br-1a2b"])

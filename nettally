@@ -36,6 +36,8 @@ NFT_TABLE = "nettally"
 SYSTEMD_DROPIN = "/etc/systemd/system.conf.d/50-nettally-ipaccounting.conf"
 UNIT_DIR = "/etc/systemd/system"
 UINT64_MAX = (1 << 64) - 1
+# Below this, the unattributed ratio is noise rather than a signal.
+ATTRIBUTION_FLOOR = 10_000_000
 HOUR = 3600
 
 # --------------------------------------------------------------------------
@@ -1036,7 +1038,10 @@ def cmd_doctor(args, cfg):
     rep = build_report(store, cfg, now - 86400, now + HOUR)
     tot = rep["interface_total"]["rx"] + rep["interface_total"]["tx"]
     un = rep["unattributed"]["rx"] + rep["unattributed"]["tx"]
-    if tot:
+    # Judging the attribution ratio needs enough traffic for the ratio to mean
+    # anything. On a fresh install a handful of keepalive bytes would otherwise
+    # read as 100% unattributed and fail the check.
+    if tot >= ATTRIBUTION_FLOOR:
         pct = un / tot * 100
         good = pct < 15
         print(f"{ok if good else warn} last 24h unattributed {pct:.1f}% "
@@ -1046,6 +1051,11 @@ def cmd_doctor(args, cfg):
             print("      a few percent is normal (L2 headers, GSO); a large share")
             print("      means real traffic has no owner - check containers, "
                   "tunnels, kernel forwarding")
+    elif tot:
+        print(f"  · only {human(tot)} in the last 24h, too little to judge "
+              "attribution yet")
+    else:
+        print("  · no traffic recorded yet")
     print()
     if failures:
         # non-zero so this is usable from a monitoring check
