@@ -77,7 +77,7 @@ with `nettally backfill` so the budget is not understated.
 ```sh
 nettally report                  # the current billing period
 nettally report --month 2026-07  # a specific month
-nettally report --days 7
+nettally report --days 7         # rolling window up to now (no budget line)
 nettally report --json           # for scripts
 nettally top                     # live per-unit rates, 5s window
 nettally doctor                  # verify everything is actually counting
@@ -158,8 +158,12 @@ Honest numbers matter more than pretty ones, so:
   counters include Ethernet framing. A large unattributed share is the real
   signal, and it means something genuinely has no owner.
 - **Loopback inflates units.** Two local services talking to each other are
-  counted by systemd but never cross the NIC. nettally reports this as
-  over-attribution rather than hiding it.
+  counted by systemd but never cross the NIC. A reverse proxy in front of a
+  backend on 127.0.0.1 is the usual case: every byte served is counted on both
+  units. nettally reports this as over-attribution rather than hiding it, and
+  `doctor` flags it without failing, since the interface totals and the budget
+  are unaffected. While it is happening, the unattributed share reads 0% whatever
+  the truth, so it cannot be judged.
 - **A restart between samples loses a little.** If a unit restarts and
   re-accumulates past its previous value within one 60s window, the difference
   is missed. Bounded by the sample interval.
@@ -180,7 +184,7 @@ Honest numbers matter more than pretty ones, so:
 ```ini
 [nettally]
 interfaces = 			; blank = autodetect from the default route
-budget = 2TB			; enables the projection line
+budget = 2TB			; enables the projection line on billing-period reports
 cycle_day = 12			; billing period resets on the 12th
 retention_months = 13
 exclude = user@*.service	; unit globs to ignore

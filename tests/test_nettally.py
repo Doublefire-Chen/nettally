@@ -309,6 +309,93 @@ class TestReport(StoreCase):
         self.assertIn("RECONCILIATION", out)
 
 
+class TestReportScope(StoreCase):
+    def cfg(self, budget=None):
+        c = dict(nt.DEFAULT_CONFIG)
+        c["budget_bytes"] = budget
+        c["cycle_day"] = 1
+        return c
+
+    def test_budget_left_out_for_a_window_that_is_not_the_period(self):
+        """--days 7 used to 'project' its traffic to its own end, i.e. now."""
+        import time as _t
+        now = int(_t.time())
+        start = (now - 86400) // nt.HOUR * nt.HOUR
+        self.store.accumulate([("iface", "eth0", 0, 0)], start)
+        self.store.accumulate([("iface", "eth0", 500, 500)], start + 60)
+        rep = nt.build_report(self.store, self.cfg(budget=100_000), start,
+                              now + nt.HOUR, budget=False)
+        self.assertNotIn("budget", rep)
+
+    def args(self, **kw):
+        import argparse
+        base = dict(month=None, days=None, since=None, until=None)
+        base.update(kw)
+        return argparse.Namespace(**base)
+
+    def test_open_ended_ranges(self):
+        cfg = self.cfg()
+        self.assertTrue(nt.resolve_range(self.args(days=7), cfg)[2])
+        self.assertTrue(nt.resolve_range(self.args(since="2026-12-01"), cfg)[2])
+        self.assertFalse(nt.resolve_range(
+            self.args(since="2026-12-01", until="2026-12-03"), cfg)[2])
+        self.assertFalse(nt.resolve_range(self.args(month="2026-11"), cfg)[2])
+        self.assertFalse(nt.resolve_range(self.args(), cfg)[2])
+
+    def test_default_range_is_the_billing_period(self):
+        start, end, _ = nt.resolve_range(self.args(), self.cfg())
+        self.assertEqual((start, end), nt.cycle_bounds(1))
+
+    def test_bound_shows_time_only_when_not_midnight(self):
+        self.assertEqual(nt.fmt_bound(int(datetime(2026, 12, 7).timestamp())),
+                         "2026-12-07")
+        self.assertEqual(nt.fmt_bound(int(datetime(2026, 12, 7, 22, 7).timestamp())),
+                         "2026-12-07 22:07")
+
+    def test_open_ended_label_reads_now(self):
+        """--since today used to print 'today → today'."""
+        start = int(datetime(2026, 12, 7).timestamp())
+        rep = nt.build_report(self.store, self.cfg(), start, start + 86400)
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            nt.print_report(rep, open_ended=True)
+        self.assertIn("2026-12-07 → now", buf.getvalue())
+
+
+class TestDoctorAttribution(unittest.TestCase):
+    def rep(self, iface, attributed):
+        return {"interface_total": {"rx": iface, "tx": 0},
+                "unattributed": {"rx": max(0, iface - attributed), "tx": 0},
+                "over_attributed": {"rx": max(0, attributed - iface), "tx": 0}}
+
+    def test_double_counting_is_not_reported_as_a_clean_pass(self):
+        """A reverse proxy and its loopback backend: 109% attributed, which
+        clamps unattributed to 0% and used to show a green tick."""
+        lines, failed = nt.attribution_check(self.rep(10 ** 10, 109 * 10 ** 8))
+        out = "\n".join(lines)
+        self.assertFalse(failed)
+        self.assertNotIn("✓", out)
+        self.assertIn("109.0%", out)
+        self.assertIn("counted twice", out)
+
+    def test_overcount_below_threshold_is_a_normal_pass(self):
+        lines, failed = nt.attribution_check(self.rep(10 ** 10, 10 ** 10 + 10 ** 7))
+        self.assertFalse(failed)
+        self.assertIn("✓", lines[0])
+
+    def test_large_unattributed_share_fails(self):
+        lines, failed = nt.attribution_check(self.rep(10 ** 10, 5 * 10 ** 9))
+        self.assertTrue(failed)
+        self.assertIn("✗", lines[0])
+
+    def test_too_little_traffic_is_not_judged(self):
+        lines, failed = nt.attribution_check(self.rep(1000, 5000))
+        self.assertFalse(failed)
+        self.assertIn("too little", lines[0])
+
+
 class TestAttributionFloor(unittest.TestCase):
     def test_floor_is_a_sane_size(self):
         """A fresh install sees a few keepalive bytes; judging the attribution

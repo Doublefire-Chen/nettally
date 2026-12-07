@@ -38,6 +38,9 @@ UNIT_DIR = "/etc/systemd/system"
 UINT64_MAX = (1 << 64) - 1
 # Below this, the unattributed ratio is noise rather than a signal.
 ATTRIBUTION_FLOOR = 10_000_000
+# Attribution above the interface by more than this share of it means traffic
+# is being counted twice. Shared by report and doctor so they never disagree.
+OVERCOUNT_SHARE = 0.01
 HOUR = 3600
 
 # --------------------------------------------------------------------------
@@ -487,6 +490,16 @@ def cycle_bounds(cycle_day, ref=None):
 
 
 def resolve_range(args, cfg):
+    """(start, end, open_ended). Open-ended ranges run up to the present, and
+    their nominal end is just a bound past now, not a date worth printing."""
+    start, end = _resolve_range(args, cfg)
+    open_ended = bool(getattr(args, "days", None)
+                      or (getattr(args, "since", None)
+                          and not getattr(args, "until", None)))
+    return start, end, open_ended
+
+
+def _resolve_range(args, cfg):
     if getattr(args, "month", None):
         m = re.match(r"^(\d{4})-(\d{1,2})$", args.month)
         if not m:
@@ -540,7 +553,9 @@ def is_container_unit(name):
     return bool(CONTAINER_UNIT_RE.match(name))
 
 
-def build_report(store, cfg, start, end):
+def build_report(store, cfg, start, end, budget=True):
+    """budget=False leaves the budget out: it is a statement about a billing
+    period, and extrapolating an arbitrary window to its own end means nothing."""
     totals = store.totals(start, end)
     groups = {"iface": [], "unit": [], "bridge": [], "prior": []}
     for (source, name, label), (rx, tx) in totals.items():
@@ -587,7 +602,7 @@ def build_report(store, cfg, start, end):
     total = iface_rx + iface_tx
     billable = total + prior_rx + prior_tx
     now = int(time.time())
-    if cfg["budget_bytes"] and start <= now < end:
+    if budget and cfg["budget_bytes"] and start <= now < end:
         first = store.first_hour(start, end)
         basis = max(start, first) if first is not None else start
         elapsed = max(1, now - basis)
@@ -606,9 +621,17 @@ def build_report(store, cfg, start, end):
     return rep
 
 
-def print_report(rep, iec=False, width=34):
-    s = datetime.fromtimestamp(rep["start"]).strftime("%Y-%m-%d")
-    e = datetime.fromtimestamp(rep["end"]).strftime("%Y-%m-%d")
+def fmt_bound(ts):
+    """A date when the bound is midnight, otherwise the date and time."""
+    d = datetime.fromtimestamp(ts)
+    if (d.hour, d.minute, d.second) == (0, 0, 0):
+        return d.strftime("%Y-%m-%d")
+    return d.strftime("%Y-%m-%d %H:%M")
+
+
+def print_report(rep, iec=False, width=34, open_ended=False):
+    s = fmt_bound(rep["start"])
+    e = "now" if open_ended else fmt_bound(rep["end"])
     total = rep["interface_total"]["rx"] + rep["interface_total"]["tx"]
 
     def line(name, rx, tx, frac=None):
@@ -665,7 +688,7 @@ def print_report(rep, iec=False, width=34):
             print(f"  {'period total (measured + declared)':<{width}}  "
                   f"▼ {human(pt['rx'], iec):>10}   ▲ {human(pt['tx'], iec):>10}")
         over = rep["over_attributed"]
-        if over["rx"] + over["tx"] > total * 0.01:
+        if over["rx"] + over["tx"] > total * OVERCOUNT_SHARE:
             print()
             print(f"  ⚠ attributed exceeds the interface by "
                   f"▼ {human(over['rx'], iec)} ▲ {human(over['tx'], iec)} — "
@@ -972,12 +995,13 @@ def cmd_sample(args, cfg):
 
 def cmd_report(args, cfg):
     store = Store(create=False)
-    start, end = resolve_range(args, cfg)
-    rep = build_report(store, cfg, start, end)
+    start, end, open_ended = resolve_range(args, cfg)
+    is_period = (start, end) == cycle_bounds(cfg["cycle_day"])
+    rep = build_report(store, cfg, start, end, budget=is_period)
     if args.json:
         print(json.dumps(rep, indent=2))
         return
-    print_report(rep, iec=args.iec)
+    print_report(rep, iec=args.iec, open_ended=open_ended)
     last = store.meta_get("last_sample")
     if last:
         age = int(time.time()) - int(last)
@@ -1013,6 +1037,45 @@ def cmd_top(args, cfg):
         if not rows:
             print("  (no traffic in this window)")
         prev = cur
+
+
+def attribution_check(rep):
+    """Doctor's verdict on a 24h report: (lines to print, failed)."""
+    tot = rep["interface_total"]["rx"] + rep["interface_total"]["tx"]
+    un = rep["unattributed"]["rx"] + rep["unattributed"]["tx"]
+    over = rep["over_attributed"]["rx"] + rep["over_attributed"]["tx"]
+    # Judging the attribution ratio needs enough traffic for the ratio to mean
+    # anything. On a fresh install a handful of keepalive bytes would otherwise
+    # read as 100% unattributed and fail the check.
+    if not tot:
+        return ["  · no traffic recorded yet"], False
+    if tot < ATTRIBUTION_FLOOR:
+        return [f"  · only {human(tot)} in the last 24h, too little to judge "
+                "attribution yet"], False
+    if over > tot * OVERCOUNT_SHARE:
+        # Unattributed is clamped at zero, so it reads 0% here whether or not
+        # real traffic is missing an owner; reporting that as a pass would lie.
+        # Not a failure: the interface total and the budget are unaffected,
+        # and a reverse proxy in front of a local backend is a normal setup
+        # that no configuration change makes go away.
+        return [f"  ! last 24h units add up to {(tot + over) / tot * 100:.1f}% "
+                f"of the interface ({human(over)} counted twice)",
+                "      usually local services talking over loopback (a reverse "
+                "proxy and its backend),",
+                "      which systemd counts on both sides but the NIC never sees;"
+                " per-unit figures",
+                "      overstate, interface totals and budget are correct, and the"
+                " unattributed",
+                "      share cannot be judged"], False
+    pct = un / tot * 100
+    good = pct < 15
+    lines = [f"  {'✓' if good else '✗'} last 24h unattributed {pct:.1f}% "
+             f"({human(un)} of {human(tot)})"]
+    if not good:
+        lines += ["      a few percent is normal (L2 headers, GSO); a large share",
+                  "      means real traffic has no owner - check containers, "
+                  "tunnels, kernel forwarding"]
+    return lines, not good
 
 
 def cmd_doctor(args, cfg):
@@ -1088,26 +1151,10 @@ def cmd_doctor(args, cfg):
 
     now = int(time.time())
     rep = build_report(store, cfg, now - 86400, now + HOUR)
-    tot = rep["interface_total"]["rx"] + rep["interface_total"]["tx"]
-    un = rep["unattributed"]["rx"] + rep["unattributed"]["tx"]
-    # Judging the attribution ratio needs enough traffic for the ratio to mean
-    # anything. On a fresh install a handful of keepalive bytes would otherwise
-    # read as 100% unattributed and fail the check.
-    if tot >= ATTRIBUTION_FLOOR:
-        pct = un / tot * 100
-        good = pct < 15
-        print(f"{ok if good else warn} last 24h unattributed {pct:.1f}% "
-              f"({human(un)} of {human(tot)})")
-        if not good:
-            failures.append("unattributed share")
-            print("      a few percent is normal (L2 headers, GSO); a large share")
-            print("      means real traffic has no owner - check containers, "
-                  "tunnels, kernel forwarding")
-    elif tot:
-        print(f"  · only {human(tot)} in the last 24h, too little to judge "
-              "attribution yet")
-    else:
-        print("  · no traffic recorded yet")
+    lines, failed = attribution_check(rep)
+    print("\n".join(lines))
+    if failed:
+        failures.append("unattributed share")
     print()
     if failures:
         # non-zero so this is usable from a monitoring check
@@ -1126,7 +1173,7 @@ def cmd_backfill(args, cfg):
     except ValueError as e:
         die(str(e))
 
-    start, end = resolve_range(args, cfg)
+    start, end, _ = resolve_range(args, cfg)
     if args.at:
         try:
             at = int(datetime.strptime(args.at, "%Y-%m-%d").timestamp())
