@@ -27,7 +27,7 @@ import sys
 import time
 from datetime import datetime, timedelta
 
-VERSION = "1.0.0"
+VERSION = "1.1.1"
 
 DB_PATH = os.environ.get("NETTALLY_DB", "/var/lib/nettally/nettally.db")
 CONFIG_PATH = os.environ.get("NETTALLY_CONFIG", "/etc/nettally/config.ini")
